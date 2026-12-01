@@ -1,0 +1,347 @@
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+from torch.utils.data import DataLoader, TensorDataset
+
+from weight_space_playground.evaluate import (
+    ClassPerformance,
+    evaluate_per_class,
+    main as evaluate_main,
+)
+from weight_space_playground.llm import cli as llm_cli
+from weight_space_playground.llm.mnist_tools import MnistWeightTools
+from weight_space_playground.llm.openai_provider import OpenAIProvider
+from weight_space_playground.llm.tools import ToolDefinition, ToolRegistry
+from weight_space_playground.llm.trace import ToolTrace
+from weight_space_playground.weight_program import load_weight_checkpoint
+
+
+class ToolRegistryTests(unittest.TestCase):
+    def test_registers_strict_function_and_executes_json_arguments(self) -> None:
+        registry = ToolRegistry()
+        registry.register(
+            ToolDefinition(
+                name="echo_value",
+                description="Echo a value.",
+                parameters={
+                    "type": "object",
+                    "properties": {"value": {"type": "string"}},
+                    "required": ["value"],
+                    "additionalProperties": False,
+                },
+                handler=lambda arguments: arguments["value"],
+            )
+        )
+
+        schema = registry.openai_tools()[0]
+        self.assertEqual(schema["type"], "function")
+        self.assertTrue(schema["strict"])
+        self.assertEqual(registry.execute("echo_value", '{"value":"ok"}'), '"ok"')
+
+    def test_rejects_unknown_tool_and_non_object_arguments(self) -> None:
+        registry = ToolRegistry()
+        with self.assertRaisesRegex(KeyError, "unregistered tool"):
+            registry.execute("missing", "{}")
+        registry.register(
+            ToolDefinition(
+                name="noop",
+                description="Does nothing.",
+                parameters={
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                    "additionalProperties": False,
+                },
+                handler=lambda _: None,
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "JSON object"):
+            registry.execute("noop", "[]")
+
+
+class MnistWeightToolsTests(unittest.TestCase):
+    def test_validation_evaluation_prints_current_score(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            experiment = MnistWeightTools(
+                weights_file=Path(directory) / "weights.pt"
+            )
+            registry = ToolRegistry()
+            experiment.register(registry)
+            results = [
+                ClassPerformance(7, 0, 100, 0.0, 3, 100),
+                ClassPerformance(3, 42, 100, 42.0, 7, 58),
+            ]
+            output = StringIO()
+            with patch(
+                "weight_space_playground.llm.mnist_tools.evaluate_per_class",
+                return_value=results,
+            ), redirect_stdout(output):
+                result = json.loads(registry.execute("evaluate_validation", "{}"))
+
+            registered_names = {tool["name"] for tool in registry.openai_tools()}
+
+        self.assertIn("Current validation score: 21.00% (42/200)", output.getvalue())
+        self.assertIn("Digit 7: 0.00% (0/100)", output.getvalue())
+        self.assertEqual(result["accuracy_percent"], 21.0)
+        self.assertEqual(result["class_performance"][0]["label"], 7)
+        self.assertNotIn("get_class_performance", registered_names)
+
+    def test_per_class_evaluation_sorts_worst_first(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            experiment = MnistWeightTools(
+                weights_file=Path(directory) / "weights.pt"
+            )
+            dataset = TensorDataset(
+                torch.zeros((10, 1, 28, 28)),
+                torch.arange(10),
+            )
+            loader = DataLoader(dataset, batch_size=10)
+            with patch(
+                "weight_space_playground.evaluate.make_dataloader",
+                return_value=loader,
+            ):
+                results = evaluate_per_class(
+                    experiment.model,
+                    Path(directory),
+                    "validation",
+                    weights=experiment.model.state_dict(),
+                )
+
+        self.assertEqual(results[0].label, 1)
+        self.assertEqual(results[0].accuracy_percent, 0.0)
+        self.assertEqual(results[-1].label, 0)
+        self.assertEqual(results[-1].accuracy_percent, 100.0)
+
+    def test_evaluator_displays_classes_worst_first_by_default(self) -> None:
+        results = [
+            ClassPerformance(7, 0, 100, 0.0, 3, 100),
+            ClassPerformance(3, 42, 100, 42.0, 7, 58),
+        ]
+        output = StringIO()
+        with patch(
+            "weight_space_playground.evaluate.evaluate_per_class",
+            return_value=results,
+        ), redirect_stdout(output):
+            exit_code = evaluate_main([])
+
+        text = output.getvalue()
+        self.assertEqual(exit_code, 0)
+        self.assertLess(text.index("Digit 7:"), text.index("Digit 3:"))
+        self.assertIn("Per-class accuracy (worst first)", text)
+
+    def test_selected_class_example_returns_pixels_and_activations(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            experiment = MnistWeightTools(
+                weights_file=Path(directory) / "weights.pt"
+            )
+            registry = ToolRegistry()
+            experiment.register(registry)
+            labels = torch.arange(10)
+            images = (
+                labels.to(torch.float32)
+                .reshape(10, 1, 1, 1)
+                .expand(10, 1, 28, 28)
+                / 10
+            )
+            loader = DataLoader(TensorDataset(images, labels), batch_size=4)
+
+            with patch(
+                "weight_space_playground.llm.mnist_tools.make_dataloader",
+                return_value=loader,
+            ):
+                result = json.loads(
+                    registry.execute(
+                        "inspect_validation_example",
+                        '{"label":3,"sample_index":0}',
+                    )
+                )
+
+        self.assertEqual(result["true_label"], 3)
+        self.assertEqual(result["predicted_label"], 0)
+        self.assertAlmostEqual(result["input_pixels"][0][0], 0.3, places=6)
+        self.assertEqual(len(result["activations"]["classifier_logits"]), 10)
+        self.assertAlmostEqual(
+            sum(result["activations"]["class_probabilities"]),
+            1.0,
+            places=6,
+        )
+
+    def test_weight_edits_persist_and_can_be_read_back(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            weights_file = Path(directory) / "weights.pt"
+            experiment = MnistWeightTools(weights_file=weights_file)
+            registry = ToolRegistry()
+            experiment.register(registry)
+
+            registry.execute(
+                "write_weight_slice",
+                json.dumps(
+                    {
+                        "parameter": "classifier.bias",
+                        "start": 2,
+                        "values": [0.25, -0.5],
+                    }
+                ),
+            )
+
+            checkpoint = load_weight_checkpoint(weights_file)
+            self.assertEqual(checkpoint["classifier.bias"][2:4].tolist(), [0.25, -0.5])
+            reloaded = MnistWeightTools(weights_file=weights_file)
+            reloaded_registry = ToolRegistry()
+            reloaded.register(reloaded_registry)
+            result = json.loads(
+                reloaded_registry.execute(
+                    "read_weight_slice",
+                    '{"parameter":"classifier.bias","start":2,"count":2}',
+                )
+            )
+            self.assertEqual(result["values"], [0.25, -0.5])
+
+
+class OpenAIProviderTests(unittest.TestCase):
+    def test_executes_function_call_and_returns_final_response_text(self) -> None:
+        registry = ToolRegistry()
+        registry.register(
+            ToolDefinition(
+                name="inspect",
+                description="Inspect.",
+                parameters={
+                    "type": "object",
+                    "properties": {},
+                    "required": [],
+                    "additionalProperties": False,
+                },
+                handler=lambda _: {"ok": True},
+            )
+        )
+        first_response = SimpleNamespace(
+            id="resp_1",
+            output=[
+                SimpleNamespace(
+                    type="function_call",
+                    name="inspect",
+                    arguments="{}",
+                    call_id="call_1",
+                )
+            ],
+            output_text="",
+        )
+        final_response = SimpleNamespace(id="resp_2", output=[], output_text="Done.")
+
+        with tempfile.TemporaryDirectory() as directory:
+            trace = ToolTrace.create(Path(directory) / "trace.jsonl")
+            with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}):
+                provider = OpenAIProvider("test-model", max_tool_rounds=3)
+            output = StringIO()
+            with patch.object(
+                provider._client.responses,
+                "create",
+                side_effect=[first_response, final_response],
+            ) as create:
+                with redirect_stdout(output):
+                    answer = provider.respond(
+                        "Do a task.",
+                        "Use the tool.",
+                        registry,
+                        trace,
+                    )
+
+            self.assertEqual(answer, "Done.")
+            self.assertIn("Model response 1 of 4", output.getvalue())
+            self.assertIn("Calling tool(s) at response 1: inspect", output.getvalue())
+            self.assertIn("Model response 2 of 4", output.getvalue())
+            second_request = create.call_args_list[1].kwargs
+            self.assertEqual(second_request["previous_response_id"], "resp_1")
+            self.assertEqual(
+                second_request["input"],
+                [
+                    {
+                        "type": "function_call_output",
+                        "call_id": "call_1",
+                        "output": '{"ok": true}',
+                    }
+                ],
+            )
+            events = [
+                json.loads(line)
+                for line in trace.path.read_text(encoding="utf-8").splitlines()
+            ]
+
+        self.assertEqual(
+            [event["event"] for event in events],
+            [
+                "run_started",
+                "model_response",
+                "tool_result",
+                "model_response",
+                "run_completed",
+            ],
+        )
+        self.assertEqual(events[1]["step"], 1)
+        self.assertEqual(events[1]["tool_calls"][0]["name"], "inspect")
+        self.assertEqual(events[2]["result"], {"ok": True})
+        self.assertTrue(events[3]["final"])
+
+    def test_cli_runs_test_evaluation_after_provider_finishes(self) -> None:
+        events: list[str] = []
+        trace_sentinel = object()
+
+        class FakeExperimentTools:
+            def __init__(self, data_dir: Path, weights_file: Path) -> None:
+                self.model = SimpleNamespace(state_dict=lambda: {})
+                self.data_dir = data_dir
+                self.weights_file = weights_file
+
+            def register(self, registry: ToolRegistry) -> None:
+                events.append(f"tools registered: {len(registry.openai_tools())}")
+
+        class FakeProvider:
+            def __init__(self, model: str, max_tool_rounds: int) -> None:
+                self.model = model
+                self.max_tool_rounds = max_tool_rounds
+
+            def respond(
+                self,
+                prompt: str,
+                instructions: str,
+                tools: ToolRegistry,
+                trace: object,
+            ) -> str:
+                _ = prompt, instructions, tools
+                if trace is not trace_sentinel:
+                    raise AssertionError("CLI passed a different trace instance")
+                events.append("tool-calling finished")
+                return "Final answer"
+
+        def fake_evaluation(*args: object, **_: object) -> None:
+            events.append("test evaluation")
+            self.assertEqual(args[2], "test")
+
+        output = StringIO()
+        with (
+            patch.object(llm_cli, "MnistWeightTools", FakeExperimentTools),
+            patch.object(llm_cli, "OpenAIProvider", FakeProvider),
+            patch.object(llm_cli, "evaluate_and_report", fake_evaluation),
+            patch.object(ToolTrace, "create", return_value=trace_sentinel),
+            redirect_stdout(output),
+        ):
+            exit_code = llm_cli.main(["--model", "test-model", "Improve accuracy"])
+
+        self.assertEqual(exit_code, 0)
+        self.assertLess(
+            events.index("tool-calling finished"),
+            events.index("test evaluation"),
+        )
+        self.assertIn("Final evaluation on the official test split:", output.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

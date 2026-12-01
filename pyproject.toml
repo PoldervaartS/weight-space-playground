@@ -1,0 +1,19 @@
+[project]
+name = "weight-space-playground"
+version = "0.1.0"
+description = "Small experiments in weight-space programming"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "openai>=2.0",
+    "torch>=2.4",
+    "torchvision>=0.19",
+]
+
+[project.scripts]
+mnist-wsp = "weight_space_playground.evaluate:main"
+mnist-wsp-llm = "weight_space_playground.llm.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

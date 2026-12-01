@@ -21,6 +21,11 @@ from weight_space_playground.llm.mnist_tools import MnistWeightTools
 from weight_space_playground.llm.openai_provider import OpenAIProvider
 from weight_space_playground.llm.tools import ToolDefinition, ToolRegistry
 from weight_space_playground.llm.trace import ToolTrace
+from weight_space_playground.model import (
+    MnistClassifier,
+    MnistModelConfig,
+    describe_model,
+)
 from weight_space_playground.weight_program import load_weight_checkpoint
 
 
@@ -68,6 +73,28 @@ class ToolRegistryTests(unittest.TestCase):
 
 
 class MnistWeightToolsTests(unittest.TestCase):
+    def test_modular_cnn_description_reports_layer_shapes_and_parameters(self) -> None:
+        model = MnistClassifier(
+            MnistModelConfig(
+                conv1_channels=2,
+                conv2_channels=3,
+                fc1_features=5,
+            )
+        )
+
+        description = describe_model(model)
+        layers = {layer["name"]: layer for layer in description["layers"]}
+
+        self.assertEqual(layers["conv1"]["output_shape"], [1, 2, 28, 28])
+        self.assertEqual(layers["pool"]["output_shape"], [1, 2, 14, 14])
+        self.assertEqual(layers["conv2"]["output_shape"], [1, 3, 14, 14])
+        self.assertEqual(layers["fc1"]["output_shape"], [1, 5])
+        self.assertEqual(layers["classifier"]["output_shape"], [1, 10])
+        self.assertEqual(
+            description["total_parameters"],
+            sum(parameter.numel() for parameter in model.parameters()),
+        )
+
     def test_validation_evaluation_prints_current_score(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             experiment = MnistWeightTools(
@@ -167,9 +194,13 @@ class MnistWeightToolsTests(unittest.TestCase):
         self.assertEqual(result["true_label"], 3)
         self.assertEqual(result["predicted_label"], 0)
         self.assertAlmostEqual(result["input_pixels"][0][0], 0.3, places=6)
-        self.assertEqual(len(result["activations"]["classifier_logits"]), 10)
+        self.assertEqual(
+            len(result["activations"]["classifier"]["values"]),
+            10,
+        )
+        self.assertIn("conv1", result["activations"])
         self.assertAlmostEqual(
-            sum(result["activations"]["class_probabilities"]),
+            sum(result["class_probabilities"]),
             1.0,
             places=6,
         )
@@ -252,12 +283,17 @@ class OpenAIProviderTests(unittest.TestCase):
                         "Use the tool.",
                         registry,
                         trace,
+                        model_description={"total_parameters": 123},
                     )
 
             self.assertEqual(answer, "Done.")
             self.assertIn("Model response 1 of 4", output.getvalue())
             self.assertIn("Calling tool(s) at response 1: inspect", output.getvalue())
             self.assertIn("Model response 2 of 4", output.getvalue())
+            self.assertIn(
+                '"total_parameters": 123',
+                create.call_args_list[0].kwargs["input"],
+            )
             second_request = create.call_args_list[1].kwargs
             self.assertEqual(second_request["previous_response_id"], "resp_1")
             self.assertEqual(
@@ -295,7 +331,13 @@ class OpenAIProviderTests(unittest.TestCase):
         trace_sentinel = object()
 
         class FakeExperimentTools:
-            def __init__(self, data_dir: Path, weights_file: Path) -> None:
+            def __init__(
+                self,
+                data_dir: Path,
+                weights_file: Path,
+                model_config: object,
+            ) -> None:
+                _ = model_config
                 self.model = SimpleNamespace(state_dict=lambda: {})
                 self.data_dir = data_dir
                 self.weights_file = weights_file
@@ -314,10 +356,13 @@ class OpenAIProviderTests(unittest.TestCase):
                 instructions: str,
                 tools: ToolRegistry,
                 trace: object,
+                model_description: dict[str, object] | None = None,
             ) -> str:
                 _ = prompt, instructions, tools
                 if trace is not trace_sentinel:
                     raise AssertionError("CLI passed a different trace instance")
+                if model_description != {"architecture": "test"}:
+                    raise AssertionError("CLI passed an unexpected model description")
                 events.append("tool-calling finished")
                 return "Final answer"
 
@@ -329,6 +374,11 @@ class OpenAIProviderTests(unittest.TestCase):
         with (
             patch.object(llm_cli, "MnistWeightTools", FakeExperimentTools),
             patch.object(llm_cli, "OpenAIProvider", FakeProvider),
+            patch.object(
+                llm_cli,
+                "describe_model",
+                return_value={"architecture": "test"},
+            ),
             patch.object(llm_cli, "evaluate_and_report", fake_evaluation),
             patch.object(ToolTrace, "create", return_value=trace_sentinel),
             redirect_stdout(output),

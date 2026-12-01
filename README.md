@@ -9,11 +9,12 @@ which presents this as a concept rather than a specific optimization method.
 
 ## MNIST weight-writing experiment
 
-The model is a single `784 -> 10` linear layer. Each output row in
-`classifier.weight` is a 28×28 pixel template for one digit, and
-`classifier.bias` adjusts that digit's score. Edit
+The model is a configurable CNN: `conv1 -> ReLU -> max pool -> conv2 -> ReLU ->
+flatten -> fc1 -> ReLU -> 10-class classifier`. Edit
 [`src/weight_space_playground/weight_program.py`](src/weight_space_playground/weight_program.py)
-to change the tensors returned by `build_weights()`.
+to change the tensors returned by `build_weights()`. The defaults use 4 and 8
+convolution channels and 32 `fc1` features. Set `--conv1-channels`,
+`--conv2-channels`, and `--fc1-features` to change those dimensions.
 
 Install dependencies and evaluate against a held-out portion of the MNIST
 training split:
@@ -35,7 +36,7 @@ After making weight edits, use the validation split to iterate. Evaluate on
 the official test split only when you are ready to report a final result:
 
 ```powershell
-uv run mnist-wsp --split test --weights-file artifacts/mnist_weights.pt
+uv run mnist-wsp --split test --weights-file artifacts/mnist_cnn_weights.pt
 ```
 
 The starting weights are all zero, so the initial predictions are a
@@ -47,10 +48,12 @@ from the training data; it is not used to update weights automatically.
 The `weight_space_playground.llm` package uses the OpenAI Responses API and
 strict function tools. It provides tools to inspect the model, read or directly
 write weight slices, evaluate overall and per-digit validation accuracy, and
-inspect one validation example's pixels and classifier activations by true
-digit label. Evaluation reports the worst-performing digits first. Weight edits
-are saved to `artifacts/mnist_weights.pt`; they are not produced by a training
-loop.
+inspect one validation example's pixels and layer activations by true digit
+label. Evaluation reports the worst-performing digits first. PyTorch FX derives
+the configured model's layer output shapes and parameter counts; this
+description is included in the first model request and returned by
+`inspect_model`. Weight edits are saved to
+`artifacts/mnist_cnn_weights.pt`; they are not produced by a training loop.
 
 Set an API key in the shell, then give the model an explicit task and model ID:
 
@@ -58,6 +61,9 @@ Set an API key in the shell, then give the model an explicit task and model ID:
 $env:OPENAI_API_KEY = "your-api-key"
 uv run mnist-wsp-llm --model <model-id> "Inspect the model and try to improve its validation accuracy by directly editing its weights."
 ```
+
+Use the same CNN size flags for both commands when loading a checkpoint made
+with a non-default configuration.
 
 The API key is read by the OpenAI SDK from `OPENAI_API_KEY`; do not put it in
 source files. Tool calling follows the

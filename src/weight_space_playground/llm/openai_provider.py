@@ -1,4 +1,5 @@
 import json
+from typing import Any
 
 from openai import OpenAI
 from openai.types.responses import ResponseInputItemParam
@@ -24,6 +25,7 @@ class OpenAIProvider:
         instructions: str,
         tools: ToolRegistry,
         trace: ToolTrace | None = None,
+        model_description: dict[str, Any] | None = None,
     ) -> str:
         if trace is None:
             trace = ToolTrace.create()
@@ -35,13 +37,20 @@ class OpenAIProvider:
             model=self.model,
             max_tool_rounds=self.max_tool_rounds,
         )
+        initial_input = prompt
+        if model_description is not None:
+            initial_input = (
+                "Current model structure and parameter description:\n"
+                f"{json.dumps(model_description, indent=2)}\n\n"
+                f"Task:\n{prompt}"
+            )
 
         try:
             print(f"Model response {response_number} of {max_responses}")
             response = self._client.responses.create(
                 model=self.model,
                 instructions=instructions,
-                input=prompt,
+                input=initial_input,
                 tools=tool_definitions,
                 parallel_tool_calls=True,
             )

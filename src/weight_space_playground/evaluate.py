@@ -5,10 +5,10 @@ from pathlib import Path
 from typing import Sequence
 
 import torch
-from torch import Tensor, nn
+from torch import Tensor
 
 from weight_space_playground.data import Split, make_dataloader
-from weight_space_playground.model import MnistClassifier
+from weight_space_playground.model import MnistClassifier, MnistModelConfig
 from weight_space_playground.weight_program import build_weights, load_weight_checkpoint
 
 
@@ -23,14 +23,14 @@ class ClassPerformance:
 
 
 def evaluate(
-    model: nn.Module,
+    model: MnistClassifier,
     data_dir: Path,
     split: Split,
     max_examples: int | None = None,
     weights: Mapping[str, Tensor] | None = None,
 ) -> tuple[int, int]:
     model.eval()
-    model.load_state_dict(build_weights() if weights is None else weights)
+    model.load_state_dict(build_weights(model) if weights is None else weights)
     correct = 0
     total = 0
 
@@ -51,14 +51,14 @@ def evaluate(
 
 
 def evaluate_per_class(
-    model: nn.Module,
+    model: MnistClassifier,
     data_dir: Path,
     split: Split,
     weights: Mapping[str, Tensor] | None = None,
     max_examples: int | None = None,
 ) -> list[ClassPerformance]:
     model.eval()
-    model.load_state_dict(build_weights() if weights is None else weights)
+    model.load_state_dict(build_weights(model) if weights is None else weights)
     class_totals = torch.zeros(10, dtype=torch.long)
     class_correct = torch.zeros(10, dtype=torch.long)
     confusion = torch.zeros((10, 10), dtype=torch.long)
@@ -116,7 +116,7 @@ def evaluate_per_class(
 
 
 def evaluate_and_report(
-    model: nn.Module,
+    model: MnistClassifier,
     data_dir: Path,
     split: Split,
     weights: Mapping[str, Tensor] | None = None,
@@ -174,11 +174,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=int,
         help="Evaluate only the first N examples for faster iterations.",
     )
+    parser.add_argument("--conv1-channels", type=int, default=4)
+    parser.add_argument("--conv2-channels", type=int, default=8)
+    parser.add_argument("--fc1-features", type=int, default=32)
     args = parser.parse_args(argv)
     if args.max_examples is not None and args.max_examples <= 0:
         parser.error("--max-examples must be positive")
 
-    model = MnistClassifier()
+    config = MnistModelConfig(
+        conv1_channels=args.conv1_channels,
+        conv2_channels=args.conv2_channels,
+        fc1_features=args.fc1_features,
+    )
+    model = MnistClassifier(config)
     weights = (
         None
         if args.weights_file is None

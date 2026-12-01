@@ -4,12 +4,15 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from weight_space_playground.model import MnistClassifier
 
-def build_weights() -> dict[str, Tensor]:
+
+def build_weights(model: MnistClassifier | None = None) -> dict[str, Tensor]:
     """Return the authored model weights; edit these tensors to program it."""
+    initialized_model = model or MnistClassifier()
     return {
-        "classifier.weight": torch.zeros((10, 28 * 28), dtype=torch.float32),
-        "classifier.bias": torch.zeros(10, dtype=torch.float32),
+        name: torch.zeros_like(value)
+        for name, value in initialized_model.state_dict().items()
     }
 
 

@@ -4,11 +4,15 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 
 from weight_space_playground.data import make_dataloader
 from weight_space_playground.evaluate import evaluate_per_class
-from weight_space_playground.model import MnistClassifier
+from weight_space_playground.model import (
+    MnistClassifier,
+    MnistModelConfig,
+    describe_model,
+)
 from weight_space_playground.weight_program import (
     build_weights,
     load_weight_checkpoint,
@@ -16,21 +20,22 @@ from weight_space_playground.weight_program import (
 from weight_space_playground.llm.tools import ToolDefinition, ToolRegistry
 
 MAX_WEIGHT_SLICE = 1024
-WEIGHT_NAMES = ("classifier.weight", "classifier.bias")
 
 
 class MnistWeightTools:
     def __init__(
         self,
         data_dir: Path = Path("data"),
-        weights_file: Path = Path("artifacts/mnist_weights.pt"),
+        weights_file: Path = Path("artifacts/mnist_cnn_weights.pt"),
+        model_config: MnistModelConfig | None = None,
     ) -> None:
         self.data_dir = data_dir
         self.weights_file = weights_file
-        self.model = MnistClassifier()
+        self.model = MnistClassifier(model_config)
         self.model.load_state_dict(self._load_weights())
 
     def register(self, registry: ToolRegistry) -> None:
+        parameter_names = list(self._named_parameters())
         registry.register(
             ToolDefinition(
                 name="inspect_model",
@@ -47,7 +52,7 @@ class MnistWeightTools:
                     {
                         "parameter": {
                             "type": "string",
-                            "enum": list(WEIGHT_NAMES),
+                            "enum": parameter_names,
                         },
                         "start": {"type": "integer"},
                         "count": {"type": "integer"},
@@ -67,7 +72,7 @@ class MnistWeightTools:
                     {
                         "parameter": {
                             "type": "string",
-                            "enum": list(WEIGHT_NAMES),
+                            "enum": parameter_names,
                         },
                         "start": {"type": "integer"},
                         "values": {"type": "array", "items": {"type": "number"}},
@@ -104,22 +109,14 @@ class MnistWeightTools:
 
     def _load_weights(self) -> dict[str, Tensor]:
         if not self.weights_file.exists():
-            return build_weights()
+            return build_weights(self.model)
         return load_weight_checkpoint(self.weights_file)
 
     def _named_parameters(self) -> dict[str, Tensor]:
         return dict(self.model.named_parameters())
 
     def _inspect_model(self, _: dict[str, Any]) -> dict[str, Any]:
-        parameters = self._named_parameters()
-        return {
-            "architecture": "28x28 pixels -> 10 linear digit scores",
-            "parameters": {
-                name: {"shape": list(value.shape), "count": value.numel()}
-                for name, value in parameters.items()
-            },
-            "total_parameters": sum(value.numel() for value in parameters.values()),
-        }
+        return describe_model(self.model)
 
     def _read_weight_slice(self, arguments: dict[str, Any]) -> dict[str, Any]:
         parameter = self._get_parameter(arguments["parameter"])
@@ -231,10 +228,22 @@ class MnistWeightTools:
                 batch_index = int(matches[sample_index - seen].item())
                 image = images[batch_index : batch_index + 1]
                 true_label = int(labels[batch_index].item())
+                activations: dict[str, Tensor] = {}
+                handles = [
+                    module.register_forward_hook(
+                        _activation_hook(name, activations)
+                    )
+                    for name, module in self.model.named_modules()
+                    if name and not any(module.children())
+                ]
                 self.model.eval()
-                with torch.inference_mode():
-                    logits = self.model(image)
-                    probabilities = torch.softmax(logits, dim=1)
+                try:
+                    with torch.inference_mode():
+                        logits = self.model(image)
+                        probabilities = torch.softmax(logits, dim=1)
+                finally:
+                    for handle in handles:
+                        handle.remove()
                 return {
                     "label": label,
                     "sample_index": sample_index,
@@ -242,9 +251,13 @@ class MnistWeightTools:
                     "predicted_label": int(logits.argmax(dim=1).item()),
                     "input_pixels": image[0, 0].tolist(),
                     "activations": {
-                        "classifier_logits": logits[0].tolist(),
-                        "class_probabilities": probabilities[0].tolist(),
+                        name: {
+                            "shape": list(value.shape[1:]),
+                            "values": value[0].tolist(),
+                        }
+                        for name, value in activations.items()
                     },
+                    "class_probabilities": probabilities[0].tolist(),
                 }
             seen += int(matches.numel())
 
@@ -253,9 +266,10 @@ class MnistWeightTools:
         )
 
     def _get_parameter(self, name: Any) -> Tensor:
-        if not isinstance(name, str) or name not in WEIGHT_NAMES:
-            raise ValueError(f"parameter must be one of {WEIGHT_NAMES}")
-        return self._named_parameters()[name]
+        parameters = self._named_parameters()
+        if not isinstance(name, str) or name not in parameters:
+            raise ValueError(f"parameter must be one of {tuple(parameters)}")
+        return parameters[name]
 
     def _save_weights(self) -> None:
         self.weights_file.parent.mkdir(parents=True, exist_ok=True)
@@ -290,3 +304,17 @@ def _as_integer(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} must be an integer")
     return value
+
+
+def _activation_hook(
+    name: str,
+    activations: dict[str, Tensor],
+):
+    def save_activation(
+        _: nn.Module,
+        __: tuple[Any, ...],
+        output: Tensor,
+    ) -> None:
+        activations[name] = output.detach()
+
+    return save_activation

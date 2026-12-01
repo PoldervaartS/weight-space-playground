@@ -7,6 +7,7 @@ from weight_space_playground.llm.mnist_tools import MnistWeightTools
 from weight_space_playground.llm.openai_provider import OpenAIProvider
 from weight_space_playground.llm.tools import ToolRegistry
 from weight_space_playground.llm.trace import ToolTrace
+from weight_space_playground.model import MnistModelConfig, describe_model
 
 DEFAULT_INSTRUCTIONS = (
     "You are programming a small MNIST classifier by directly inspecting and "
@@ -31,7 +32,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--weights-file",
         type=Path,
-        default=Path("artifacts/mnist_weights.pt"),
+        default=Path("artifacts/mnist_cnn_weights.pt"),
         help="File where direct weight edits are saved.",
     )
     parser.add_argument(
@@ -40,6 +41,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=12,
         help="Maximum number of tool-call round trips.",
     )
+    parser.add_argument("--conv1-channels", type=int, default=4)
+    parser.add_argument("--conv2-channels", type=int, default=8)
+    parser.add_argument("--fc1-features", type=int, default=32)
     parser.add_argument(
         "--trace-file",
         type=Path,
@@ -50,13 +54,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.max_tool_rounds < 1:
         parser.error("--max-tool-rounds must be at least 1")
 
-    experiment_tools = MnistWeightTools(args.data_dir, args.weights_file)
+    model_config = MnistModelConfig(
+        conv1_channels=args.conv1_channels,
+        conv2_channels=args.conv2_channels,
+        fc1_features=args.fc1_features,
+    )
+    experiment_tools = MnistWeightTools(
+        args.data_dir,
+        args.weights_file,
+        model_config,
+    )
     registry = ToolRegistry()
     experiment_tools.register(registry)
 
     trace = ToolTrace.create(args.trace_file)
     provider = OpenAIProvider(args.model, args.max_tool_rounds)
-    answer = provider.respond(args.prompt, DEFAULT_INSTRUCTIONS, registry, trace)
+    answer = provider.respond(
+        args.prompt,
+        DEFAULT_INSTRUCTIONS,
+        registry,
+        trace,
+        model_description=describe_model(experiment_tools.model),
+    )
     print(answer)
     print("Final evaluation on the official test split:")
     evaluate_and_report(

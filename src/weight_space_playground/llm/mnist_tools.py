@@ -1,5 +1,7 @@
 import math
+import re
 import tempfile
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -8,6 +10,7 @@ from torch import Tensor, nn
 
 from weight_space_playground.data import make_dataloader
 from weight_space_playground.evaluate import evaluate_per_class
+from weight_space_playground.llm.tools import ToolDefinition, ToolRegistry
 from weight_space_playground.model import (
     MnistClassifier,
     MnistModelConfig,
@@ -17,9 +20,9 @@ from weight_space_playground.weight_program import (
     build_weights,
     load_weight_checkpoint,
 )
-from weight_space_playground.llm.tools import ToolDefinition, ToolRegistry
 
 MAX_WEIGHT_SLICE = 1024
+MAX_CHECKPOINT_NAME_LENGTH = 64
 
 
 class MnistWeightTools:
@@ -28,9 +31,11 @@ class MnistWeightTools:
         data_dir: Path = Path("data"),
         weights_file: Path = Path("artifacts/mnist_cnn_weights.pt"),
         model_config: MnistModelConfig | None = None,
+        checkpoint_dir: Path = Path("artifacts/mnist_checkpoints"),
     ) -> None:
         self.data_dir = data_dir
         self.weights_file = weights_file
+        self.checkpoint_dir = checkpoint_dir
         self.model = MnistClassifier(model_config)
         self.model.load_state_dict(self._load_weights())
 
@@ -79,6 +84,47 @@ class MnistWeightTools:
                     }
                 ),
                 handler=self._write_weight_slice,
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name="save_model_checkpoint",
+                description=(
+                    "Save an immutable named checkpoint of the current model "
+                    "before risky edits. Existing checkpoint names are not "
+                    "overwritten."
+                ),
+                parameters=_object_schema(
+                    {
+                        "checkpoint_name": {
+                            "type": "string",
+                            "description": (
+                                "A unique name using letters, numbers, underscores, "
+                                "or hyphens."
+                            ),
+                        },
+                    }
+                ),
+                handler=self._save_model_checkpoint,
+            )
+        )
+        registry.register(
+            ToolDefinition(
+                name="load_model_checkpoint",
+                description=(
+                    "Restore the model from a named checkpoint and update the "
+                    "configured weights file. The checkpoint must match this "
+                    "model's architecture."
+                ),
+                parameters=_object_schema(
+                    {
+                        "checkpoint_name": {
+                            "type": "string",
+                            "description": "The name passed to save_model_checkpoint.",
+                        },
+                    }
+                ),
+                handler=self._load_model_checkpoint,
             )
         )
         registry.register(
@@ -166,6 +212,40 @@ class MnistWeightTools:
             "saved_to": str(self.weights_file),
         }
 
+    def _save_model_checkpoint(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        name, path = self._checkpoint_path(arguments["checkpoint_name"])
+        if path.exists():
+            raise FileExistsError(f"Checkpoint already exists: {path}")
+        _save_state_dict(path, self.model.state_dict())
+        return {"checkpoint_name": name, "saved_to": str(path)}
+
+    def _load_model_checkpoint(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        name, path = self._checkpoint_path(arguments["checkpoint_name"])
+        checkpoint = load_weight_checkpoint(path)
+        candidate = MnistClassifier(self.model.config)
+        candidate.load_state_dict(checkpoint)
+        restored_state = candidate.state_dict()
+        _save_state_dict(self.weights_file, restored_state)
+        self.model.load_state_dict(restored_state)
+        return {
+            "checkpoint_name": name,
+            "loaded_from": str(path),
+            "saved_to": str(self.weights_file),
+        }
+
+    def _checkpoint_path(self, value: Any) -> tuple[str, Path]:
+        if (
+            not isinstance(value, str)
+            or len(value) > MAX_CHECKPOINT_NAME_LENGTH
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", value) is None
+        ):
+            raise ValueError(
+                "checkpoint_name must start with a letter or number and contain "
+                f"only letters, numbers, underscores, or hyphens (max "
+                f"{MAX_CHECKPOINT_NAME_LENGTH} characters)"
+            )
+        return value, self.checkpoint_dir / f"{value}.pt"
+
     def _evaluate_validation(self, _: dict[str, Any]) -> dict[str, Any]:
         results = evaluate_per_class(
             self.model,
@@ -198,15 +278,15 @@ class MnistWeightTools:
             "total": total,
             "accuracy_percent": accuracy_percent,
             "class_performance": [
-            {
-                "label": result.label,
-                "correct": result.correct,
-                "total": result.total,
-                "accuracy_percent": result.accuracy_percent,
-                "most_confused_prediction": result.most_confused_prediction,
-                "confusion_count": result.confusion_count,
-            }
-            for result in results
+                {
+                    "label": result.label,
+                    "correct": result.correct,
+                    "total": result.total,
+                    "accuracy_percent": result.accuracy_percent,
+                    "most_confused_prediction": result.most_confused_prediction,
+                    "confusion_count": result.confusion_count,
+                }
+                for result in results
             ],
         }
 
@@ -272,23 +352,7 @@ class MnistWeightTools:
         return parameters[name]
 
     def _save_weights(self) -> None:
-        self.weights_file.parent.mkdir(parents=True, exist_ok=True)
-        state = {
-            name: value.detach().cpu()
-            for name, value in self.model.state_dict().items()
-        }
-        with tempfile.NamedTemporaryFile(
-            dir=self.weights_file.parent,
-            prefix=f"{self.weights_file.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as temporary:
-            temporary_path = Path(temporary.name)
-        try:
-            torch.save(state, temporary_path)
-            temporary_path.replace(self.weights_file)
-        finally:
-            temporary_path.unlink(missing_ok=True)
+        _save_state_dict(self.weights_file, self.model.state_dict())
 
 
 def _object_schema(properties: dict[str, Any]) -> dict[str, Any]:
@@ -300,6 +364,26 @@ def _object_schema(properties: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _save_state_dict(path: Path, state_dict: Mapping[str, Tensor]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    state = {
+        name: value.detach().cpu()
+        for name, value in state_dict.items()
+    }
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent,
+        prefix=f"{path.name}.",
+        suffix=".tmp",
+        delete=False,
+    ) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        torch.save(state, temporary_path)
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
 def _as_integer(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} must be an integer")
@@ -309,10 +393,10 @@ def _as_integer(value: Any, name: str) -> int:
 def _activation_hook(
     name: str,
     activations: dict[str, Tensor],
-):
+) -> Callable[[nn.Module, tuple[Any, ...], Tensor], None]:
     def save_activation(
-        _: nn.Module,
-        __: tuple[Any, ...],
+        _module: nn.Module,
+        _inputs: tuple[Any, ...],
         output: Tensor,
     ) -> None:
         activations[name] = output.detach()

@@ -95,6 +95,34 @@ class MnistWeightToolsTests(unittest.TestCase):
             sum(parameter.numel() for parameter in model.parameters()),
         )
 
+    def test_weight_tools_expose_configured_cnn_parameters(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            experiment = MnistWeightTools(
+                weights_file=Path(directory) / "weights.pt",
+                model_config=MnistModelConfig(
+                    conv1_channels=2,
+                    conv2_channels=3,
+                    fc1_features=5,
+                ),
+            )
+            registry = ToolRegistry()
+            experiment.register(registry)
+
+            write_tool = next(
+                tool
+                for tool in registry.openai_tools()
+                if tool["name"] == "write_weight_slice"
+            )
+            parameter_enum = write_tool["parameters"]["properties"]["parameter"][
+                "enum"
+            ]
+
+        self.assertEqual(
+            set(parameter_enum),
+            set(dict(experiment.model.named_parameters())),
+        )
+        self.assertIn("conv2.weight", parameter_enum)
+
     def test_validation_evaluation_prints_current_score(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             experiment = MnistWeightTools(
@@ -235,6 +263,89 @@ class MnistWeightToolsTests(unittest.TestCase):
                 )
             )
             self.assertEqual(result["values"], [0.25, -0.5])
+
+    def test_model_checkpoint_tools_restore_saved_weights(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            experiment = MnistWeightTools(
+                weights_file=root / "current.pt",
+                checkpoint_dir=root / "checkpoints",
+            )
+            registry = ToolRegistry()
+            experiment.register(registry)
+
+            saved = json.loads(
+                registry.execute(
+                    "save_model_checkpoint",
+                    '{"checkpoint_name":"before-risky-edit"}',
+                )
+            )
+            registry.execute(
+                "write_weight_slice",
+                '{"parameter":"classifier.bias","start":0,"values":[2.5]}',
+            )
+            self.assertEqual(experiment.model.classifier.bias[0].item(), 2.5)
+
+            loaded = json.loads(
+                registry.execute(
+                    "load_model_checkpoint",
+                    '{"checkpoint_name":"before-risky-edit"}',
+                )
+            )
+
+            with self.assertRaises(FileExistsError):
+                registry.execute(
+                    "save_model_checkpoint",
+                    '{"checkpoint_name":"before-risky-edit"}',
+                )
+            with self.assertRaisesRegex(ValueError, "checkpoint_name"):
+                registry.execute(
+                    "load_model_checkpoint",
+                    '{"checkpoint_name":"../outside"}',
+                )
+
+            persisted = load_weight_checkpoint(root / "current.pt")
+
+        self.assertEqual(saved["checkpoint_name"], "before-risky-edit")
+        self.assertEqual(loaded["checkpoint_name"], "before-risky-edit")
+        self.assertEqual(experiment.model.classifier.bias[0].item(), 0.0)
+        self.assertEqual(persisted["classifier.bias"][0].item(), 0.0)
+
+    def test_incompatible_checkpoint_does_not_change_current_model(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkpoint_dir = root / "checkpoints"
+            source = MnistWeightTools(
+                weights_file=root / "source.pt",
+                model_config=MnistModelConfig(
+                    conv1_channels=2,
+                    conv2_channels=3,
+                    fc1_features=5,
+                ),
+                checkpoint_dir=checkpoint_dir,
+            )
+            source_registry = ToolRegistry()
+            source.register(source_registry)
+            source_registry.execute(
+                "save_model_checkpoint",
+                '{"checkpoint_name":"small-cnn"}',
+            )
+
+            target = MnistWeightTools(
+                weights_file=root / "target.pt",
+                checkpoint_dir=checkpoint_dir,
+            )
+            target_registry = ToolRegistry()
+            target.register(target_registry)
+            bias_before = target.model.classifier.bias.detach().clone()
+            with self.assertRaisesRegex(RuntimeError, "size mismatch"):
+                target_registry.execute(
+                    "load_model_checkpoint",
+                    '{"checkpoint_name":"small-cnn"}',
+                )
+
+            self.assertTrue(torch.equal(target.model.classifier.bias, bias_before))
+            self.assertFalse((root / "target.pt").exists())
 
 
 class OpenAIProviderTests(unittest.TestCase):

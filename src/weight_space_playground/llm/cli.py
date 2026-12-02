@@ -14,7 +14,9 @@ DEFAULT_INSTRUCTIONS = (
     "editing its weights. Do not use gradient descent, optimizers, or training "
     "loops. Use the validation tool to measure changes, and do not request the "
     "official test set. Only use the provided tools to inspect, edit, and "
-    "evaluate the model."
+    "evaluate the model. Before risky weight edits, save a named checkpoint. "
+    "After edits, evaluate validation performance; if it gets worse, reload the "
+    "checkpoint to restore the prior weights."
 )
 
 

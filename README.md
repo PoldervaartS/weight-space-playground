@@ -49,7 +49,11 @@ The `weight_space_playground.llm` package uses the OpenAI Responses API and
 strict function tools. It provides tools to inspect the model, read or directly
 write weight slices, evaluate overall and per-digit validation accuracy, and
 inspect one validation example's pixels and layer activations by true digit
-label. Evaluation reports the worst-performing digits first. PyTorch FX derives
+label. Save immutable named checkpoints with `save_model_checkpoint` before
+risky edits; if validation performance drops, `load_model_checkpoint` restores
+the saved weights and updates the active weights file. Checkpoints are stored in
+`artifacts/mnist_checkpoints/` and must match the configured model dimensions.
+Evaluation reports the worst-performing digits first. PyTorch FX derives
 the configured model's layer output shapes and parameter counts; this
 description is included in the first model request and returned by
 `inspect_model`. Weight edits are saved to

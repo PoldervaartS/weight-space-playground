@@ -24,8 +24,35 @@ def make_dataloader(
     )
 
     if split == "validation":
-        generator = torch.Generator().manual_seed(SPLIT_SEED)
-        indices = torch.randperm(len(dataset), generator=generator)[:VALIDATION_SIZE]
-        dataset = Subset(dataset, indices.tolist())
+        dataset = Subset(dataset, _validation_indices(len(dataset)).tolist())
 
     return DataLoader(dataset, batch_size=batch_size, shuffle=False)
+
+
+def make_train_dataloader(
+    data_dir: Path,
+    batch_size: int = 128,
+    seed: int = SPLIT_SEED,
+) -> DataLoader:
+    dataset = MNIST(
+        root=str(data_dir),
+        train=True,
+        download=True,
+        transform=ToTensor(),
+    )
+    validation_indices = _validation_indices(len(dataset))
+    validation_index_set = set(validation_indices.tolist())
+    train_indices = [
+        index for index in range(len(dataset)) if index not in validation_index_set
+    ]
+    return DataLoader(
+        Subset(dataset, train_indices),
+        batch_size=batch_size,
+        shuffle=True,
+        generator=torch.Generator().manual_seed(seed),
+    )
+
+
+def _validation_indices(dataset_size: int) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(SPLIT_SEED)
+    return torch.randperm(dataset_size, generator=generator)[:VALIDATION_SIZE]

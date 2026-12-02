@@ -1,9 +1,11 @@
 # Weight-Space Playground
 
 Experiments in treating neural-network weights as a program to inspect and
-write. The first experiment is a small MNIST classifier whose weights are
-authored directly in Python; there is no optimizer, gradient descent, or
-training loop. The experiment is inspired by the
+write. The direct-weight experiment uses a small MNIST classifier whose
+weights are authored directly in Python, without an optimizer or training
+loop. A separate command also supports conventional gradient-descent training
+so its saved weights can be loaded and hand-tuned. The direct-weight
+experiment is inspired by the
 [weight-space programming article](https://rikiyat.github.io/blog/weight-space-programming/),
 which presents this as a concept rather than a specific optimization method.
 
@@ -47,6 +49,35 @@ uv run mnist-wsp --split test --weights-file artifacts/mnist_cnn_weights.pt
 The starting weights are all zero, so the initial predictions are a
 non-learning baseline. The validation split is selected deterministically
 from the training data; it is not used to update weights automatically.
+
+## Gradient-descent training
+
+Train the configurable CNN (the default) with Adam and cross-entropy loss:
+
+```powershell
+uv run mnist-wsp-train
+```
+
+By default, training runs for five epochs and writes a state-dict checkpoint
+to `artifacts/mnist_cnn_trained_weights.pt`. The training loader excludes the
+same deterministic 10,000-example validation split used by the evaluator.
+The training command defaults to 128 `fc1` features.
+Choose the MLP or adjust the hidden width, training duration, batch size, and
+learning rate with options such as:
+
+```powershell
+uv run mnist-wsp-train --architecture mlp --fc1-features 128 --epochs 5
+```
+
+The saved weights can be handed to the LLM weight-editing workflow. Keep the
+architecture and hidden width the same as when training:
+
+```powershell
+$env:OPENAI_API_KEY = "your-api-key"
+uv run mnist-wsp-llm --model <model-id> `
+  --weights-file artifacts/mnist_cnn_trained_weights.pt --fc1-features 128 `
+  "Inspect the trained model and improve its weights."
+```
 
 ## OpenAI tool-calling experiment
 

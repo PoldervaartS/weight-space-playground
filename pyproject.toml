@@ -13,6 +13,7 @@ dependencies = [
 [project.scripts]
 mnist-wsp = "weight_space_playground.evaluate:main"
 mnist-wsp-llm = "weight_space_playground.llm.cli:main"
+mnist-wsp-train = "weight_space_playground.train:main"
 
 [build-system]
 requires = ["hatchling"]

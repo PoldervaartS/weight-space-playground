@@ -11,7 +11,8 @@
   reasoning-model performance. In this project, `write_weight_slices` accepts
   multiple parameter ranges per call; explain its zero-based flattened offsets
   and batch format, and encourage batching related edits.
-- **[data] [evaluation]** Use validation data during the tool loop; reserve the
-  official test split for the final evaluation.
+- **[data] [evaluation]** Use validation data for evaluation and the training
+  subset for failure-example inspection; reserve the official test split for
+  final evaluation.
 - **[testing] [uv]** Run tests with
   `uv run python -m unittest discover -s tests -v`.

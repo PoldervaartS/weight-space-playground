@@ -1,13 +1,19 @@
-# Weight-Space Playground
+# Weight-Space Programming Playground
 
-Experiments in treating neural-network weights as a program to inspect and
-write. The direct-weight experiment uses a small MNIST classifier whose
-weights are authored directly in Python, without an optimizer or training
-loop. A separate command also supports conventional gradient-descent training
-so its saved weights can be loaded and hand-tuned. The direct-weight
-experiment is inspired by the
+This repository explores weight-space programming on MNIST: can an LLM
+understand and hand-author a neural network by inspecting and editing its
+weights? Directly writing weights has been much harder than training
+the same small models with backpropagation. Hand-written models scored
+very poorly in comparison to traditional backwards propogation methods.
+
+
+The experiments did find a middle ground: after training a CNN,
+the LLM made surgical weight edits using validation results and failing
+examples from the training subset. Validation improved from 98.10% to 98.32%
+(190 to 168 errors), followed by a 98.49% final score on the untouched test
+set. The project is inspired by the
 [weight-space programming article](https://rikiyat.github.io/blog/weight-space-programming/),
-which presents this as a concept rather than a specific optimization method.
+which introduces the idea of programming through neural-network weights.
 
 ## MNIST weight-writing experiment
 
@@ -79,55 +85,91 @@ uv run mnist-wsp-llm --model <model-id> `
   "Inspect the trained model and improve its weights."
 ```
 
-## OpenAI tool-calling experiment
+## Experiments: hand-written weights and surgical tuning
 
-The `weight_space_playground.llm` package uses the OpenAI Responses API and
-strict function tools. It provides tools to inspect the model, read any
-in-bounds number of weight values, write arbitrary-sized batches
-across multiple parameters, evaluate overall and per-digit validation accuracy,
-and inspect one validation example's pixels and layer activations by true digit
-label. Evaluation reports the worst-performing digits first. PyTorch FX derives
-the configured model's layer output shapes and parameter counts; this
-description is included in the first model request and returned by
-`inspect_model`. Weight edits are saved to
-an architecture-specific file (`artifacts/mnist_cnn_weights.pt` or
-`artifacts/mnist_mlp_weights.pt` by default); they are not produced by a
-training loop.
+The hand-written runs started with zero weights and used direct weight
+edits; the backpropagation baselines used five training epochs. The repository's
+CNN has a configurable `fc1` projection after the convolutional layers: the
+hand-written run used 4 features, while the trained CNN below uses 128.
 
-Set an API key in the shell, then give the model an explicit task and model ID:
+| Experiment | Setup | Result |
+| --- | --- | --- |
+| 1 | Hand-written linear classifier, `784 -> 10` | 67.82% validation |
+| 2 | Hand-written CNN, 4/8 convolution channels, `fc1=4` | 55.41% validation; 56.17% test |
+| 2 backprop | CNN, `fc1=128`, five epochs | 98.10% validation before surgical tuning |
+| 3 | Hand-written MLP, `784 -> 4 -> 10` | 47.48% test |
+| 3 backprop | MLP, `784 -> 4 -> 10`, five epochs | About 96% |
+| 4 | Backprop CNN followed by 20 rounds of surgical weight edits | Validation: 98.10% -> 98.32%; final test: 98.49% |
+
+The Experiment 4 error reduction was measured on validation: 190 errors became
+168 on the same 10,000 examples (22 fewer, an 11.6% reduction). The final
+official test evaluation was a separate result: 9,849/10,000 correct (98.49%).
+The failing-example tool searches only the training subset; it does not reveal
+validation or test images. The LLM uses validation scores to judge edits, and
+the CLI reports the test score after the run. The test score was not used to
+choose individual edits.
+
+The experiments support a few tentative observations:
+
+1. The Neural Network is just as much a black-box in terms of explainability and programmability
+   to the LLM as it is for us. Just with a higher attention to detail.
+2. The simpler neural network is the best case scenario for getting it to perform from scratch.
+   Backpropagation far outperforms in 
+3. Surgical edits to a trained CNN improved validation results and were
+   followed by a performance increase.
+
+### Experiment output images
+
+| Experiment 1: hand-written linear | Experiment 2: hand-written CNN |
+| --- | --- |
+| ![Experiment 1 console output](assets/Experiment_1.png) | ![Experiment 2 console output](assets/Experiment_2.png) |
+
+| Experiment 3: hand-written MLP | Experiment 4: trained CNN with surgical edits |
+| --- | --- |
+| ![Experiment 3 console output](assets/Experiment_3.png) | ![Experiment 4 console output](assets/Experiment_4.png) |
+
+### Recreate the runs
+
+Run these commands from the repository root. Set an API key and choose a model
+ID available to your OpenAI account:
 
 ```powershell
 $env:OPENAI_API_KEY = "your-api-key"
-uv run mnist-wsp-llm --model <model-id> "Inspect the model and try to improve its validation accuracy by directly editing its weights."
+$model = "gpt-6.2-astra"
 ```
 
-For an article-style from-scratch experiment, reset the active weights to zero
-and start with no task text:
+For the hand-written CNN and four-feature MLP baselines:
 
 ```powershell
-uv run mnist-wsp-llm --model <model-id> --from-scratch
+uv run mnist-wsp-llm --model $model --from-scratch `
+  --max-tool-rounds 20
+uv run mnist-wsp-llm --model $model --from-scratch --architecture mlp `
+  --fc1-features 4 --max-tool-rounds 20
 ```
 
-Add `--architecture mlp` to use the one-hidden-layer fully connected network
-instead of the default CNN:
+For Experiment 4, train the CNN then point the LLM runner at
+that checkpoint. The LLM runner keeps editing the same file, uses validation
+scores during the run, and evaluates on the official test split when finished:
 
 ```powershell
-uv run mnist-wsp-llm --model <model-id> --from-scratch --architecture mlp
+uv run mnist-wsp-train --architecture cnn --fc1-features 128 --epochs 5 `
+  --seed 42 --weights-file artifacts/mnist_cnn_trained_weights.pt
+uv run mnist-wsp-llm --model $model --architecture cnn --fc1-features 128 `
+  --max-tool-rounds 20 --weights-file artifacts/mnist_cnn_trained_weights.pt `
+  "Inspect the trained model and improve its weights"
 ```
 
-This mode initializes every MNIST parameter to zero and asks the model to write
-the classifier directly, without gradients or a training loop. The model can
-use validation forward passes to evaluate its edits. After the model returns,
-the CLI also evaluates the final weights on the official test split.
+To repeat the same backpropagation-plus-surgery workflow for the four-feature
+hidden-layer model:
 
-The API key is read by the OpenAI SDK from `OPENAI_API_KEY`; do not put it in
-source files. Tool calling follows the
-[OpenAI function-calling guide](https://developers.openai.com/api/docs/guides/function-calling).
-The loop is bounded by `--max-tool-rounds`; tools only expose validation data.
-Each run writes a structured JSONL path trace under `artifacts/tool-traces/`,
-including response steps, tool names, arguments, results, and errors. Use
-`--trace-file path\to\trace.jsonl` to choose a specific new log file; existing
-files are not overwritten. The console also shows response progress, invoked
-tool names, and evaluation scores.
-After the model returns its final response, the CLI runs one evaluation on the
-official test split and reports overall and per-digit scores.
+```powershell
+uv run mnist-wsp-train --architecture mlp --fc1-features 4 --epochs 5 `
+  --seed 42 --weights-file artifacts/mnist_mlp_trained_weights.pt
+uv run mnist-wsp-llm --model $model --architecture mlp --fc1-features 4 `
+  --max-tool-rounds 20 --weights-file artifacts/mnist_mlp_trained_weights.pt `
+  "Inspect the trained model and improve its weights"
+```
+
+The pure linear `784 -> 10` model in Experiment 1 is not currently a selectable
+architecture in the packaged CLIs; its output is included here as an experiment
+record.

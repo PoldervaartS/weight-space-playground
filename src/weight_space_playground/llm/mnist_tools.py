@@ -1,13 +1,13 @@
 import math
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
 import torch
 from torch import Tensor, nn
 
-from weight_space_playground.data import make_dataloader
+from weight_space_playground.data import make_dataloader, make_train_dataloader
 from weight_space_playground.evaluate import evaluate_per_class
 from weight_space_playground.llm.tools import ToolDefinition, ToolRegistry
 from weight_space_playground.model import (
@@ -174,6 +174,37 @@ class MnistWeightTools:
                 handler=self._inspect_validation_example,
             )
         )
+        registry.register(
+            ToolDefinition(
+                name="inspect_failing_example",
+                description=(
+                    "Inspect one currently misclassified image from the MNIST "
+                    "training subset and the active model's forward pass. This "
+                    "subset excludes the validation and official test examples. "
+                    "label selects the true digit (0-9); sample_index is its "
+                    "zero-based offset among currently failing training examples "
+                    "with that true label. The failing examples are recomputed "
+                    "from the current weights on every call. Returns the 28x28 "
+                    "input pixels, predicted label, class probabilities, and "
+                    "layer activations. Example: label=3, sample_index=0 "
+                    "inspects the first currently misclassified training example "
+                    "whose true digit is 3."
+                ),
+                parameters=_object_schema(
+                    {
+                        "label": {
+                            "type": "integer",
+                            "description": "True digit label, from 0 through 9.",
+                        },
+                        "sample_index": {
+                            "type": "integer",
+                            "description": "Zero-based offset among currently misclassified training examples with that true label.",
+                        },
+                    }
+                ),
+                handler=self._inspect_failing_example,
+            )
+        )
 
     def _load_weights(self) -> dict[str, Tensor]:
         if not self.weights_file.exists():
@@ -305,6 +336,30 @@ class MnistWeightTools:
         self,
         arguments: dict[str, Any],
     ) -> dict[str, Any]:
+        return self._inspect_example(
+            arguments,
+            lambda: make_dataloader("validation", self.data_dir),
+            "validation",
+        )
+
+    def _inspect_failing_example(
+        self,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        return self._inspect_example(
+            arguments,
+            lambda: make_train_dataloader(self.data_dir),
+            "failing training",
+            failing_only=True,
+        )
+
+    def _inspect_example(
+        self,
+        arguments: dict[str, Any],
+        batch_factory: Callable[[], Iterable[tuple[Tensor, Tensor]]],
+        example_type: str,
+        failing_only: bool = False,
+    ) -> dict[str, Any]:
         label = _as_integer(arguments["label"], "label")
         sample_index = _as_integer(arguments["sample_index"], "sample_index")
         if not 0 <= label < 10:
@@ -313,8 +368,15 @@ class MnistWeightTools:
             raise ValueError("sample_index must be non-negative")
 
         seen = 0
-        for images, labels in make_dataloader("validation", self.data_dir):
-            matches = torch.nonzero(labels == label, as_tuple=True)[0]
+        if failing_only:
+            self.model.eval()
+        for images, labels in batch_factory():
+            matching_labels = labels == label
+            if failing_only:
+                with torch.inference_mode():
+                    predictions = self.model(images).argmax(dim=1)
+                matching_labels &= predictions != labels
+            matches = torch.nonzero(matching_labels, as_tuple=True)[0]
             if sample_index < seen + matches.numel():
                 batch_index = int(matches[sample_index - seen].item())
                 image = images[batch_index : batch_index + 1]
@@ -353,7 +415,7 @@ class MnistWeightTools:
             seen += int(matches.numel())
 
         raise ValueError(
-            f"No validation example at offset {sample_index} for label {label}"
+            f"No {example_type} example at offset {sample_index} for label {label}"
         )
 
     def _get_parameter(self, name: Any) -> Tensor:

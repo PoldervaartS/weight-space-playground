@@ -285,6 +285,44 @@ class MnistWeightToolsTests(unittest.TestCase):
             places=6,
         )
 
+    def test_inspect_failing_example_selects_training_misclassifications(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            experiment = MnistWeightTools(
+                weights_file=Path(directory) / "weights.pt"
+            )
+            registry = ToolRegistry()
+            experiment.register(registry)
+            images = (
+                torch.arange(1, 5, dtype=torch.float32)
+                .reshape(4, 1, 1, 1)
+                .expand(4, 1, 28, 28)
+                / 10
+            )
+            labels = torch.tensor([3, 0, 3, 3])
+            loader = DataLoader(TensorDataset(images, labels), batch_size=2)
+
+            with patch(
+                "weight_space_playground.llm.mnist_tools.make_train_dataloader",
+                return_value=loader,
+            ) as make_train_loader:
+                result = json.loads(
+                    registry.execute(
+                        "inspect_failing_example",
+                        '{"label":3,"sample_index":1}',
+                    )
+                )
+                with self.assertRaisesRegex(ValueError, "No failing training example"):
+                    registry.execute(
+                        "inspect_failing_example",
+                        '{"label":0,"sample_index":0}',
+                    )
+
+        self.assertEqual(make_train_loader.call_count, 2)
+        self.assertEqual(make_train_loader.call_args.args, (Path("data"),))
+        self.assertEqual(result["true_label"], 3)
+        self.assertEqual(result["predicted_label"], 0)
+        self.assertAlmostEqual(result["input_pixels"][0][0], 0.3, places=6)
+
     def test_weight_edits_persist_and_can_be_read_back(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             weights_file = Path(directory) / "weights.pt"
@@ -542,6 +580,7 @@ class OpenAIProviderTests(unittest.TestCase):
             events.index("test evaluation"),
         )
         self.assertIn("Final evaluation on the official test split:", output.getvalue())
+        self.assertNotIn("not an unbiased held-out estimate", output.getvalue())
 
 
 if __name__ == "__main__":

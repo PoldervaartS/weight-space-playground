@@ -73,6 +73,52 @@ class ToolRegistryTests(unittest.TestCase):
 
 
 class MnistWeightToolsTests(unittest.TestCase):
+    def test_default_model_uses_four_fc1_features(self) -> None:
+        model = MnistClassifier()
+
+        self.assertEqual(model.config.fc1_features, 4)
+        self.assertEqual(sum(parameter.numel() for parameter in model.parameters()), 6662)
+
+    def test_one_hidden_layer_mlp_architecture(self) -> None:
+        model = MnistClassifier(MnistModelConfig(architecture="mlp"))
+
+        description = describe_model(model)
+        layers = {layer["name"]: layer for layer in description["layers"]}
+
+        self.assertEqual(description["output_shape"], [1, 10])
+        self.assertEqual(layers["flatten"]["output_shape"], [1, 784])
+        self.assertEqual(layers["fc1"]["output_shape"], [1, 4])
+        self.assertEqual(layers["classifier"]["output_shape"], [1, 10])
+        self.assertNotIn("conv1", layers)
+        self.assertEqual(description["total_parameters"], 3190)
+
+    def test_from_scratch_resets_and_saves_zero_weights(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            weights_file = Path(directory) / "weights.pt"
+            torch.save(
+                {
+                    name: torch.ones_like(parameter)
+                    for name, parameter in MnistClassifier().named_parameters()
+                },
+                weights_file,
+            )
+
+            experiment = MnistWeightTools(
+                weights_file=weights_file,
+                start_zero=True,
+            )
+
+            self.assertTrue(
+                all(
+                    torch.count_nonzero(parameter).item() == 0
+                    for parameter in experiment.model.parameters()
+                )
+            )
+            saved = load_weight_checkpoint(weights_file)
+            self.assertTrue(
+                all(torch.count_nonzero(parameter).item() == 0 for parameter in saved.values())
+            )
+
     def test_modular_cnn_description_reports_layer_shapes_and_parameters(self) -> None:
         model = MnistClassifier(
             MnistModelConfig(
@@ -111,17 +157,23 @@ class MnistWeightToolsTests(unittest.TestCase):
             write_tool = next(
                 tool
                 for tool in registry.openai_tools()
-                if tool["name"] == "write_weight_slice"
+                if tool["name"] == "write_weight_slices"
             )
-            parameter_enum = write_tool["parameters"]["properties"]["parameter"][
-                "enum"
+            registered_names = {tool["name"] for tool in registry.openai_tools()}
+            update_schema = write_tool["parameters"]["properties"]["updates"][
+                "items"
             ]
+            parameter_enum = update_schema["properties"]["parameter"]["enum"]
 
         self.assertEqual(
             set(parameter_enum),
             set(dict(experiment.model.named_parameters())),
         )
+        self.assertIn("updates", write_tool["parameters"]["required"])
+        self.assertNotIn("maxItems", write_tool["parameters"]["properties"]["updates"])
         self.assertIn("conv2.weight", parameter_enum)
+        self.assertNotIn("save_model_checkpoint", registered_names)
+        self.assertNotIn("load_model_checkpoint", registered_names)
 
     def test_validation_evaluation_prints_current_score(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -240,18 +292,35 @@ class MnistWeightToolsTests(unittest.TestCase):
             registry = ToolRegistry()
             experiment.register(registry)
 
-            registry.execute(
-                "write_weight_slice",
-                json.dumps(
-                    {
-                        "parameter": "classifier.bias",
-                        "start": 2,
-                        "values": [0.25, -0.5],
-                    }
-                ),
+            result = json.loads(
+                registry.execute(
+                    "write_weight_slices",
+                    json.dumps(
+                        {
+                            "updates": [
+                                {
+                                    "parameter": "fc1.weight",
+                                    "start": 1,
+                                    "values": [0.25] * 1025,
+                                },
+                                {
+                                    "parameter": "classifier.bias",
+                                    "start": 2,
+                                    "values": [0.25, -0.5],
+                                },
+                            ]
+                        }
+                    ),
+                )
             )
 
             checkpoint = load_weight_checkpoint(weights_file)
+            self.assertEqual(result["update_count"], 2)
+            self.assertEqual(result["updated_values"], 1027)
+            self.assertEqual(
+                checkpoint["fc1.weight"].reshape(-1)[1:1026].tolist(),
+                [0.25] * 1025,
+            )
             self.assertEqual(checkpoint["classifier.bias"][2:4].tolist(), [0.25, -0.5])
             reloaded = MnistWeightTools(weights_file=weights_file)
             reloaded_registry = ToolRegistry()
@@ -259,94 +328,41 @@ class MnistWeightToolsTests(unittest.TestCase):
             result = json.loads(
                 reloaded_registry.execute(
                     "read_weight_slice",
-                    '{"parameter":"classifier.bias","start":2,"count":2}',
+                    '{"parameter":"fc1.weight","start":1,"count":1025}',
                 )
             )
-            self.assertEqual(result["values"], [0.25, -0.5])
+            self.assertEqual(result["values"], [0.25] * 1025)
 
-    def test_model_checkpoint_tools_restore_saved_weights(self) -> None:
+    def test_batch_weight_write_validates_all_updates_before_mutating(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
             experiment = MnistWeightTools(
-                weights_file=root / "current.pt",
-                checkpoint_dir=root / "checkpoints",
+                weights_file=Path(directory) / "weights.pt"
             )
             registry = ToolRegistry()
             experiment.register(registry)
 
-            saved = json.loads(
+            with self.assertRaisesRegex(ValueError, "out of bounds"):
                 registry.execute(
-                    "save_model_checkpoint",
-                    '{"checkpoint_name":"before-risky-edit"}',
-                )
-            )
-            registry.execute(
-                "write_weight_slice",
-                '{"parameter":"classifier.bias","start":0,"values":[2.5]}',
-            )
-            self.assertEqual(experiment.model.classifier.bias[0].item(), 2.5)
-
-            loaded = json.loads(
-                registry.execute(
-                    "load_model_checkpoint",
-                    '{"checkpoint_name":"before-risky-edit"}',
-                )
-            )
-
-            with self.assertRaises(FileExistsError):
-                registry.execute(
-                    "save_model_checkpoint",
-                    '{"checkpoint_name":"before-risky-edit"}',
-                )
-            with self.assertRaisesRegex(ValueError, "checkpoint_name"):
-                registry.execute(
-                    "load_model_checkpoint",
-                    '{"checkpoint_name":"../outside"}',
+                    "write_weight_slices",
+                    json.dumps(
+                        {
+                            "updates": [
+                                {
+                                    "parameter": "classifier.bias",
+                                    "start": 0,
+                                    "values": [1.0],
+                                },
+                                {
+                                    "parameter": "classifier.bias",
+                                    "start": 10,
+                                    "values": [2.0],
+                                },
+                            ]
+                        }
+                    ),
                 )
 
-            persisted = load_weight_checkpoint(root / "current.pt")
-
-        self.assertEqual(saved["checkpoint_name"], "before-risky-edit")
-        self.assertEqual(loaded["checkpoint_name"], "before-risky-edit")
-        self.assertEqual(experiment.model.classifier.bias[0].item(), 0.0)
-        self.assertEqual(persisted["classifier.bias"][0].item(), 0.0)
-
-    def test_incompatible_checkpoint_does_not_change_current_model(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            checkpoint_dir = root / "checkpoints"
-            source = MnistWeightTools(
-                weights_file=root / "source.pt",
-                model_config=MnistModelConfig(
-                    conv1_channels=2,
-                    conv2_channels=3,
-                    fc1_features=5,
-                ),
-                checkpoint_dir=checkpoint_dir,
-            )
-            source_registry = ToolRegistry()
-            source.register(source_registry)
-            source_registry.execute(
-                "save_model_checkpoint",
-                '{"checkpoint_name":"small-cnn"}',
-            )
-
-            target = MnistWeightTools(
-                weights_file=root / "target.pt",
-                checkpoint_dir=checkpoint_dir,
-            )
-            target_registry = ToolRegistry()
-            target.register(target_registry)
-            bias_before = target.model.classifier.bias.detach().clone()
-            with self.assertRaisesRegex(RuntimeError, "size mismatch"):
-                target_registry.execute(
-                    "load_model_checkpoint",
-                    '{"checkpoint_name":"small-cnn"}',
-                )
-
-            self.assertTrue(torch.equal(target.model.classifier.bias, bias_before))
-            self.assertFalse((root / "target.pt").exists())
-
+            self.assertEqual(experiment.model.classifier.bias[0].item(), 0.0)
 
 class OpenAIProviderTests(unittest.TestCase):
     def test_executes_function_call_and_returns_final_response_text(self) -> None:
@@ -439,6 +455,8 @@ class OpenAIProviderTests(unittest.TestCase):
 
     def test_cli_runs_test_evaluation_after_provider_finishes(self) -> None:
         events: list[str] = []
+        captured_instructions: list[str] = []
+        captured_model_configs: list[MnistModelConfig] = []
         trace_sentinel = object()
 
         class FakeExperimentTools:
@@ -447,8 +465,12 @@ class OpenAIProviderTests(unittest.TestCase):
                 data_dir: Path,
                 weights_file: Path,
                 model_config: object,
+                start_zero: bool = False,
             ) -> None:
-                _ = model_config
+                _ = start_zero
+                if not isinstance(model_config, MnistModelConfig):
+                    raise AssertionError("CLI passed an invalid model config")
+                captured_model_configs.append(model_config)
                 self.model = SimpleNamespace(state_dict=lambda: {})
                 self.data_dir = data_dir
                 self.weights_file = weights_file
@@ -469,7 +491,8 @@ class OpenAIProviderTests(unittest.TestCase):
                 trace: object,
                 model_description: dict[str, object] | None = None,
             ) -> str:
-                _ = prompt, instructions, tools
+                _ = prompt, tools
+                captured_instructions.append(instructions)
                 if trace is not trace_sentinel:
                     raise AssertionError("CLI passed a different trace instance")
                 if model_description != {"architecture": "test"}:
@@ -494,9 +517,26 @@ class OpenAIProviderTests(unittest.TestCase):
             patch.object(ToolTrace, "create", return_value=trace_sentinel),
             redirect_stdout(output),
         ):
-            exit_code = llm_cli.main(["--model", "test-model", "Improve accuracy"])
+            exit_code = llm_cli.main(
+                [
+                    "--model",
+                    "test-model",
+                    "--max-tool-rounds",
+                    "50",
+                    "--architecture",
+                    "mlp",
+                    "--from-scratch",
+                ]
+            )
 
         self.assertEqual(exit_code, 0)
+        self.assertEqual(captured_model_configs[0].architecture, "mlp")
+        self.assertIn("configured maximum is 50 tool-call rounds", captured_instructions[0])
+        self.assertIn(
+            "leaving up to 49 additional tool-call rounds",
+            captured_instructions[0],
+        )
+        self.assertIn("evaluate after each coherent batch", captured_instructions[0])
         self.assertLess(
             events.index("tool-calling finished"),
             events.index("test evaluation"),

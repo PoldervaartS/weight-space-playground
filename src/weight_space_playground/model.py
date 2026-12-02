@@ -1,5 +1,5 @@
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from torch import Tensor, nn
@@ -11,19 +11,29 @@ from torch.fx.passes.shape_prop import ShapeProp
 class MnistModelConfig:
     conv1_channels: int = 4
     conv2_channels: int = 8
-    fc1_features: int = 32
+    fc1_features: int = 4
+    architecture: Literal["cnn", "mlp"] = "cnn"
 
     def __post_init__(self) -> None:
+        if self.architecture not in ("cnn", "mlp"):
+            raise ValueError("architecture must be 'cnn' or 'mlp'")
         if min(self.conv1_channels, self.conv2_channels, self.fc1_features) < 1:
-            raise ValueError("CNN layer sizes must all be positive")
+            raise ValueError("Model layer sizes must all be positive")
 
 
 class MnistClassifier(nn.Module):
-    """Configurable conv-pool-conv MLP classifier for 28x28 MNIST images."""
+    """Configurable CNN or one-hidden-layer MLP for 28x28 MNIST images."""
 
     def __init__(self, config: MnistModelConfig | None = None) -> None:
         super().__init__()
         self.config = config or MnistModelConfig()
+        if self.config.architecture == "mlp":
+            self.flatten = nn.Flatten(start_dim=1)
+            self.fc1 = nn.Linear(28 * 28, self.config.fc1_features)
+            self.relu3 = nn.ReLU()
+            self.classifier = nn.Linear(self.config.fc1_features, 10)
+            return
+
         self.conv1 = nn.Conv2d(1, self.config.conv1_channels, kernel_size=3, padding=1)
         self.relu1 = nn.ReLU()
         self.pool = nn.MaxPool2d(kernel_size=2, stride=2)
@@ -40,6 +50,11 @@ class MnistClassifier(nn.Module):
         self.classifier = nn.Linear(self.config.fc1_features, 10)
 
     def forward(self, images: Tensor) -> Tensor:
+        if self.config.architecture == "mlp":
+            activations = self.flatten(images)
+            activations = self.relu3(self.fc1(activations))
+            return self.classifier(activations)
+
         activations = self.pool(self.relu1(self.conv1(images)))
         activations = self.relu2(self.conv2(activations))
         activations = self.flatten(activations)

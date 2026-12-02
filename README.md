@@ -13,8 +13,13 @@ The model is a configurable CNN: `conv1 -> ReLU -> max pool -> conv2 -> ReLU ->
 flatten -> fc1 -> ReLU -> 10-class classifier`. Edit
 [`src/weight_space_playground/weight_program.py`](src/weight_space_playground/weight_program.py)
 to change the tensors returned by `build_weights()`. The defaults use 4 and 8
-convolution channels and 32 `fc1` features. Set `--conv1-channels`,
-`--conv2-channels`, and `--fc1-features` to change those dimensions.
+convolution channels and 4 `fc1` features. The CLI exposes `--fc1-features`;
+change the convolution channel defaults in `MnistModelConfig` in
+[`src/weight_space_playground/model.py`](src/weight_space_playground/model.py)
+directly when you want to alter the CNN width.
+Both the evaluator and LLM runner also support `--architecture mlp`, a
+fully connected `784 -> hidden -> 10` network with a ReLU hidden layer. Its
+hidden width is set by `--fc1-features`.
 
 Install dependencies and evaluate against a held-out portion of the MNIST
 training split:
@@ -46,18 +51,17 @@ from the training data; it is not used to update weights automatically.
 ## OpenAI tool-calling experiment
 
 The `weight_space_playground.llm` package uses the OpenAI Responses API and
-strict function tools. It provides tools to inspect the model, read or directly
-write weight slices, evaluate overall and per-digit validation accuracy, and
-inspect one validation example's pixels and layer activations by true digit
-label. Save immutable named checkpoints with `save_model_checkpoint` before
-risky edits; if validation performance drops, `load_model_checkpoint` restores
-the saved weights and updates the active weights file. Checkpoints are stored in
-`artifacts/mnist_checkpoints/` and must match the configured model dimensions.
-Evaluation reports the worst-performing digits first. PyTorch FX derives
+strict function tools. It provides tools to inspect the model, read any
+in-bounds number of weight values, write arbitrary-sized batches
+across multiple parameters, evaluate overall and per-digit validation accuracy,
+and inspect one validation example's pixels and layer activations by true digit
+label. Evaluation reports the worst-performing digits first. PyTorch FX derives
 the configured model's layer output shapes and parameter counts; this
 description is included in the first model request and returned by
 `inspect_model`. Weight edits are saved to
-`artifacts/mnist_cnn_weights.pt`; they are not produced by a training loop.
+an architecture-specific file (`artifacts/mnist_cnn_weights.pt` or
+`artifacts/mnist_mlp_weights.pt` by default); they are not produced by a
+training loop.
 
 Set an API key in the shell, then give the model an explicit task and model ID:
 
@@ -66,8 +70,24 @@ $env:OPENAI_API_KEY = "your-api-key"
 uv run mnist-wsp-llm --model <model-id> "Inspect the model and try to improve its validation accuracy by directly editing its weights."
 ```
 
-Use the same CNN size flags for both commands when loading a checkpoint made
-with a non-default configuration.
+For an article-style from-scratch experiment, reset the active weights to zero
+and start with no task text:
+
+```powershell
+uv run mnist-wsp-llm --model <model-id> --from-scratch
+```
+
+Add `--architecture mlp` to use the one-hidden-layer fully connected network
+instead of the default CNN:
+
+```powershell
+uv run mnist-wsp-llm --model <model-id> --from-scratch --architecture mlp
+```
+
+This mode initializes every MNIST parameter to zero and asks the model to write
+the classifier directly, without gradients or a training loop. The model can
+use validation forward passes to evaluate its edits. After the model returns,
+the CLI also evaluates the final weights on the official test split.
 
 The API key is read by the OpenAI SDK from `OPENAI_API_KEY`; do not put it in
 source files. Tool calling follows the

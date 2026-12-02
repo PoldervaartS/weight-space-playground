@@ -1,5 +1,4 @@
 import math
-import re
 import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -21,30 +20,35 @@ from weight_space_playground.weight_program import (
     load_weight_checkpoint,
 )
 
-MAX_WEIGHT_SLICE = 1024
-MAX_CHECKPOINT_NAME_LENGTH = 64
-
-
 class MnistWeightTools:
     def __init__(
         self,
         data_dir: Path = Path("data"),
-        weights_file: Path = Path("artifacts/mnist_cnn_weights.pt"),
+        weights_file: Path | None = None,
         model_config: MnistModelConfig | None = None,
-        checkpoint_dir: Path = Path("artifacts/mnist_checkpoints"),
+        start_zero: bool = False,
     ) -> None:
         self.data_dir = data_dir
-        self.weights_file = weights_file
-        self.checkpoint_dir = checkpoint_dir
         self.model = MnistClassifier(model_config)
-        self.model.load_state_dict(self._load_weights())
+        self.weights_file = weights_file or Path(
+            f"artifacts/mnist_{self.model.config.architecture}_weights.pt"
+        )
+        initial_weights = build_weights(self.model) if start_zero else self._load_weights()
+        self.model.load_state_dict(initial_weights)
+        if start_zero:
+            self._save_weights()
 
     def register(self, registry: ToolRegistry) -> None:
         parameter_names = list(self._named_parameters())
         registry.register(
             ToolDefinition(
                 name="inspect_model",
-                description="Get the MNIST model architecture and parameter shapes.",
+                description=(
+                    "Inspect the active MNIST classifier before planning weight "
+                    "edits. Returns the configured architecture, each layer's "
+                    "output shape, parameter names and shapes, per-layer counts, "
+                    "and the total parameter count. Takes no arguments."
+                ),
                 parameters=_object_schema({}),
                 handler=self._inspect_model,
             )
@@ -52,15 +56,28 @@ class MnistWeightTools:
         registry.register(
             ToolDefinition(
                 name="read_weight_slice",
-                description="Read up to 1024 flattened values from a model parameter.",
+                description=(
+                    "Read a contiguous range of values from one flattened model "
+                    "parameter. Use this to inspect current weights at specific "
+                    "offsets before deciding what to edit; the range must stay "
+                    "within the parameter. Example: parameter='fc1.weight', "
+                    "start=0, count=4 reads the first four values."
+                ),
                 parameters=_object_schema(
                     {
                         "parameter": {
                             "type": "string",
+                            "description": "Exact parameter name from the model, such as 'fc1.weight'.",
                             "enum": parameter_names,
                         },
-                        "start": {"type": "integer"},
-                        "count": {"type": "integer"},
+                        "start": {
+                            "type": "integer",
+                            "description": "Zero-based offset in the flattened parameter.",
+                        },
+                        "count": {
+                            "type": "integer",
+                            "description": "Positive number of consecutive values to read; must fit within the parameter.",
+                        },
                     }
                 ),
                 handler=self._read_weight_slice,
@@ -68,69 +85,63 @@ class MnistWeightTools:
         )
         registry.register(
             ToolDefinition(
-                name="write_weight_slice",
+                name="write_weight_slices",
                 description=(
-                    "Directly write up to 1024 consecutive model weights. "
-                    "Values are saved to the configured weights file."
+                    "Write one or more contiguous ranges of weights, including "
+                    "ranges from different layers, in one call. Each update "
+                    "specifies a parameter name, zero-based flattened start "
+                    "offset, and ordered finite values; every range must fit "
+                    "within its parameter. There is no tool-imposed value-count "
+                    "cap. The entire batch is validated before any values change, "
+                    "then saved once to the configured weights file. Prefer "
+                    "batching related layer edits rather than making one call "
+                    "per slice. Example (two short slices): "
+                    "{\"updates\":[{\"parameter\":\"conv1.weight\",\"start\":0,"
+                    "\"values\":[0.1,-0.1]},{\"parameter\":\"classifier.bias\","
+                    "\"start\":2,\"values\":[0.25,-0.25]}]}."
                 ),
                 parameters=_object_schema(
                     {
-                        "parameter": {
-                            "type": "string",
-                            "enum": parameter_names,
-                        },
-                        "start": {"type": "integer"},
-                        "values": {"type": "array", "items": {"type": "number"}},
+                        "updates": {
+                            "type": "array",
+                            "description": "Non-empty list of parameter ranges to apply and save together.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "parameter": {
+                                        "type": "string",
+                                        "description": "Exact parameter name from the model, such as 'conv1.weight'.",
+                                        "enum": parameter_names,
+                                    },
+                                    "start": {
+                                        "type": "integer",
+                                        "description": "Zero-based offset in the flattened parameter.",
+                                    },
+                                    "values": {
+                                        "type": "array",
+                                        "description": "Finite numbers written in order starting at start; use the complete list for the desired range.",
+                                        "items": {"type": "number"},
+                                    },
+                                },
+                                "required": ["parameter", "start", "values"],
+                                "additionalProperties": False,
+                            },
+                        }
                     }
                 ),
-                handler=self._write_weight_slice,
-            )
-        )
-        registry.register(
-            ToolDefinition(
-                name="save_model_checkpoint",
-                description=(
-                    "Save an immutable named checkpoint of the current model "
-                    "before risky edits. Existing checkpoint names are not "
-                    "overwritten."
-                ),
-                parameters=_object_schema(
-                    {
-                        "checkpoint_name": {
-                            "type": "string",
-                            "description": (
-                                "A unique name using letters, numbers, underscores, "
-                                "or hyphens."
-                            ),
-                        },
-                    }
-                ),
-                handler=self._save_model_checkpoint,
-            )
-        )
-        registry.register(
-            ToolDefinition(
-                name="load_model_checkpoint",
-                description=(
-                    "Restore the model from a named checkpoint and update the "
-                    "configured weights file. The checkpoint must match this "
-                    "model's architecture."
-                ),
-                parameters=_object_schema(
-                    {
-                        "checkpoint_name": {
-                            "type": "string",
-                            "description": "The name passed to save_model_checkpoint.",
-                        },
-                    }
-                ),
-                handler=self._load_model_checkpoint,
+                handler=self._write_weight_slices,
             )
         )
         registry.register(
             ToolDefinition(
                 name="evaluate_validation",
-                description="Evaluate the current weights on the MNIST validation split.",
+                description=(
+                    "Measure the active model on the MNIST validation split "
+                    "without changing weights. Call after a coherent batch of "
+                    "edits to check whether accuracy improved. Returns overall "
+                    "accuracy and per-digit results sorted from weakest to "
+                    "strongest. Takes no arguments."
+                ),
                 parameters=_object_schema({}),
                 handler=self._evaluate_validation,
             )
@@ -139,14 +150,25 @@ class MnistWeightTools:
             ToolDefinition(
                 name="inspect_validation_example",
                 description=(
-                    "Run one validation image of the requested true digit through "
-                    "the model. sample_index is a zero-based offset among examples "
-                    "with that label."
+                    "Inspect one validation image and the active model's forward "
+                    "pass for that example. Use this to diagnose a digit class "
+                    "after checking aggregate validation accuracy. label selects "
+                    "the true digit (0-9); sample_index is its zero-based offset "
+                    "among validation examples with that true label. Returns the "
+                    "28x28 input pixels, predicted label, class probabilities, "
+                    "and layer activations. Example: label=3, sample_index=0 "
+                    "inspects the first validation example whose true digit is 3."
                 ),
                 parameters=_object_schema(
                     {
-                        "label": {"type": "integer"},
-                        "sample_index": {"type": "integer"},
+                        "label": {
+                            "type": "integer",
+                            "description": "True digit label, from 0 through 9.",
+                        },
+                        "sample_index": {
+                            "type": "integer",
+                            "description": "Zero-based offset among validation examples with that true label.",
+                        },
                     }
                 ),
                 handler=self._inspect_validation_example,
@@ -168,8 +190,8 @@ class MnistWeightTools:
         parameter = self._get_parameter(arguments["parameter"])
         start = _as_integer(arguments["start"], "start")
         count = _as_integer(arguments["count"], "count")
-        if count < 1 or count > MAX_WEIGHT_SLICE:
-            raise ValueError(f"count must be between 1 and {MAX_WEIGHT_SLICE}")
+        if count < 1:
+            raise ValueError("count must be at least 1")
         end = start + count
         flat = parameter.reshape(-1)
         if start < 0 or end > flat.numel():
@@ -180,71 +202,60 @@ class MnistWeightTools:
             "values": flat[start:end].tolist(),
         }
 
-    def _write_weight_slice(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        name = arguments["parameter"]
-        parameter = self._get_parameter(name)
-        start = _as_integer(arguments["start"], "start")
-        values = arguments["values"]
-        if not isinstance(values, list) or not 1 <= len(values) <= MAX_WEIGHT_SLICE:
-            raise ValueError(
-                f"values must contain between 1 and {MAX_WEIGHT_SLICE} numbers"
-            )
-        if any(
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(value)
-            for value in values
-        ):
-            raise ValueError("values must contain only finite numbers")
+    def _write_weight_slices(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        updates = arguments.get("updates")
+        if not isinstance(updates, list) or not updates:
+            raise ValueError("updates must be a non-empty list")
 
-        end = start + len(values)
-        flat = parameter.reshape(-1)
-        if start < 0 or end > flat.numel():
-            raise ValueError("Requested weight slice is out of bounds")
-        replacement = torch.tensor(values, dtype=parameter.dtype)
+        prepared_updates: list[tuple[str, int, Tensor, Tensor]] = []
+        for index, update in enumerate(updates):
+            if not isinstance(update, dict):
+                raise ValueError(f"updates[{index}] must be an object")
+            name = update.get("parameter")
+            if not isinstance(name, str):
+                raise ValueError(f"updates[{index}].parameter must be a string")
+            parameter = self._get_parameter(name)
+            start = _as_integer(update.get("start"), f"updates[{index}].start")
+            values = update.get("values")
+            if not isinstance(values, list) or not values:
+                raise ValueError(f"updates[{index}].values must be a non-empty list")
+            if any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                for value in values
+            ):
+                raise ValueError(
+                    f"updates[{index}].values must contain only finite numbers"
+                )
+
+            end = start + len(values)
+            flat = parameter.reshape(-1)
+            if start < 0 or end > flat.numel():
+                raise ValueError(f"updates[{index}] is out of bounds")
+            replacement = torch.tensor(values, dtype=parameter.dtype)
+            prepared_updates.append((name, start, flat, replacement))
+
         with torch.no_grad():
-            flat[start:end].copy_(replacement)
+            for _, start, flat, replacement in prepared_updates:
+                flat[start : start + replacement.numel()].copy_(replacement)
         self._save_weights()
         return {
-            "parameter": name,
-            "updated_values": len(values),
-            "start": start,
+            "update_count": len(prepared_updates),
+            "updated_values": sum(
+                replacement.numel()
+                for _, _, _, replacement in prepared_updates
+            ),
+            "updates": [
+                {
+                    "parameter": name,
+                    "start": start,
+                    "updated_values": replacement.numel(),
+                }
+                for name, start, _, replacement in prepared_updates
+            ],
             "saved_to": str(self.weights_file),
         }
-
-    def _save_model_checkpoint(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        name, path = self._checkpoint_path(arguments["checkpoint_name"])
-        if path.exists():
-            raise FileExistsError(f"Checkpoint already exists: {path}")
-        _save_state_dict(path, self.model.state_dict())
-        return {"checkpoint_name": name, "saved_to": str(path)}
-
-    def _load_model_checkpoint(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        name, path = self._checkpoint_path(arguments["checkpoint_name"])
-        checkpoint = load_weight_checkpoint(path)
-        candidate = MnistClassifier(self.model.config)
-        candidate.load_state_dict(checkpoint)
-        restored_state = candidate.state_dict()
-        _save_state_dict(self.weights_file, restored_state)
-        self.model.load_state_dict(restored_state)
-        return {
-            "checkpoint_name": name,
-            "loaded_from": str(path),
-            "saved_to": str(self.weights_file),
-        }
-
-    def _checkpoint_path(self, value: Any) -> tuple[str, Path]:
-        if (
-            not isinstance(value, str)
-            or len(value) > MAX_CHECKPOINT_NAME_LENGTH
-            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", value) is None
-        ):
-            raise ValueError(
-                "checkpoint_name must start with a letter or number and contain "
-                f"only letters, numbers, underscores, or hyphens (max "
-                f"{MAX_CHECKPOINT_NAME_LENGTH} characters)"
-            )
-        return value, self.checkpoint_dir / f"{value}.pt"
 
     def _evaluate_validation(self, _: dict[str, Any]) -> dict[str, Any]:
         results = evaluate_per_class(

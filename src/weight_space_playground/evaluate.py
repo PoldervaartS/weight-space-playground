@@ -174,16 +174,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=int,
         help="Evaluate only the first N examples for faster iterations.",
     )
-    parser.add_argument("--conv1-channels", type=int, default=4)
-    parser.add_argument("--conv2-channels", type=int, default=8)
-    parser.add_argument("--fc1-features", type=int, default=32)
+    parser.add_argument(
+        "--architecture",
+        choices=("cnn", "mlp"),
+        default="cnn",
+        help="Evaluate the CNN or the one-hidden-layer fully connected network.",
+    )
+    parser.add_argument(
+        "--fc1-features",
+        type=int,
+        default=4,
+        help="Hidden width for the MLP or fc1 width for the CNN.",
+    )
     args = parser.parse_args(argv)
     if args.max_examples is not None and args.max_examples <= 0:
         parser.error("--max-examples must be positive")
 
     config = MnistModelConfig(
-        conv1_channels=args.conv1_channels,
-        conv2_channels=args.conv2_channels,
+        architecture=args.architecture,
         fc1_features=args.fc1_features,
     )
     model = MnistClassifier(config)
